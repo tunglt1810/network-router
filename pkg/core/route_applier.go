@@ -33,9 +33,10 @@ type routeState struct {
 // state file that records them.
 //
 // It is the single writer. Every mutation takes the same mutex, so route state
-// stays consistent even though it is reachable from the DNS handler goroutines
-// that the DNS library spawns per query. Those goroutines only enqueue work, so
-// answering a query never waits on `route` to finish.
+// stays consistent even though it is called concurrently from the DNS handler
+// goroutines that the DNS library spawns per query. Installing routes before
+// sending the DNS reply ensures the client's first connection uses the tethered
+// path rather than falling back to the default route.
 type RouteApplier struct {
 	manager   RouteManager
 	snapshots *SnapshotStore
@@ -43,10 +44,6 @@ type RouteApplier struct {
 
 	mu      sync.Mutex
 	applied map[string]struct{}
-
-	queue     chan []string
-	done      chan struct{}
-	closeOnce sync.Once
 
 	persistMu    sync.Mutex
 	persistTimer *time.Timer
@@ -58,90 +55,30 @@ func NewRouteApplier(manager RouteManager, snapshots *SnapshotStore, statePath s
 		snapshots: snapshots,
 		statePath: statePath,
 		applied:   make(map[string]struct{}),
-		queue:     make(chan []string, 256),
-		done:      make(chan struct{}),
 	}
 }
 
-// Start launches the worker that drains dynamically discovered hosts.
-func (a *RouteApplier) Start() {
-	go a.run()
-}
-
-// Stop shuts the worker down and flushes any pending state write.
+// Stop flushes any pending state write before shutdown.
 func (a *RouteApplier) Stop() {
-	a.closeOnce.Do(func() { close(a.done) })
 	a.flushState()
-}
-
-func (a *RouteApplier) run() {
-	for {
-		select {
-		case <-a.done:
-			return
-		case destinations := <-a.queue:
-			a.addBatch(destinations)
-		}
-	}
-}
-
-// Submit enqueues hosts learned from a DNS answer. It never blocks the caller:
-// the DNS reply must go out without waiting for the routing table.
-func (a *RouteApplier) Submit(destinations []string) {
-	if len(destinations) == 0 {
-		return
-	}
-
-	// Filter against the applied set first so a full queue is not consumed by
-	// hosts that are already routed.
-	pending := make([]string, 0, len(destinations))
-	a.mu.Lock()
-	for _, destination := range destinations {
-		normalized, err := normalizeDestination(destination)
-		if err != nil {
-			continue
-		}
-		if _, exists := a.applied[normalized]; !exists {
-			pending = append(pending, normalized)
-		}
-	}
-	a.mu.Unlock()
-
-	if len(pending) == 0 {
-		return
-	}
-
-	select {
-	case a.queue <- pending:
-	default:
-		log.Printf("⚠️ Route queue is full, dropping %d host(s); they will be picked up on the next answer", len(pending))
-	}
 }
 
 // AddMany installs routes synchronously and returns every failure encountered.
 // Callers decide whether a partial result is acceptable.
 func (a *RouteApplier) AddMany(destinations []string) []error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
 	var failures []error
 	for _, destination := range destinations {
-		if err := a.addLocked(destination); err != nil {
+		if err := a.addOne(destination); err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return failures
 }
 
-func (a *RouteApplier) addBatch(destinations []string) {
+func (a *RouteApplier) addOne(destination string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	for _, destination := range destinations {
-		if err := a.addLocked(destination); err != nil {
-			log.Printf("❌ Dynamic route for %s failed: %v", destination, err)
-		}
-	}
+	return a.addLocked(destination)
 }
 
 func (a *RouteApplier) addLocked(destination string) error {
@@ -394,6 +331,9 @@ func validateRoutableIP(ip net.IP) error {
 		return fmt.Errorf("refusing to route multicast address %s", ip)
 	case ip.IsLinkLocalUnicast():
 		return fmt.Errorf("refusing to route link-local address %s", ip)
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1]&0xc0 == 64 {
+		return fmt.Errorf("refusing to route CGNAT/Tailscale address %s", ip)
 	}
 	return nil
 }

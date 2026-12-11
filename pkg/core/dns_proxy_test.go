@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/miekg/dns"
 )
@@ -163,7 +162,7 @@ func TestForceIPv4AnswersIPv6PreferringTypesEmpty(t *testing.T) {
 	}
 }
 
-func TestHandleRequestSubmitsResolvedHostsForRouting(t *testing.T) {
+func TestHandleRequestInstallsRoutesBeforeReplying(t *testing.T) {
 	harness := newHarness()
 	harness.responses["172.20.10.1:53"] = answerMsg(dns.RcodeSuccess, "203.0.113.77")
 
@@ -173,27 +172,25 @@ func TestHandleRequestSubmitsResolvedHostsForRouting(t *testing.T) {
 
 	manager := NewMockRouteManager()
 	applier := NewRouteApplier(manager, snapshots, filepath.Join(t.TempDir(), "state.yaml"))
-	applier.Start()
-	defer applier.Stop()
 
 	upstream := NewUpstreamResolver(config, snapshots)
 	upstream.exchange = harness.exchange
 	upstream.lookupDNS = func(string) []string { return []string{"172.20.10.1"} }
 
 	proxy := NewDNSProxy(config, upstream, applier)
-	writer := &captureWriter{}
+	routesAtWrite := false
+	writer := &captureWriter{
+		onWrite: func() {
+			routesAtWrite = contains(manager.routes(), "203.0.113.77/32")
+		},
+	}
 	proxy.handleDNSRequest(writer, queryFor("example.com", dns.TypeA))
 
 	if writer.msg == nil || len(writer.msg.Answer) != 1 {
 		t.Fatalf("expected the answer to be returned, got %#v", writer.msg)
 	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && applier.Count() == 0 {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !contains(manager.routes(), "203.0.113.77/32") {
-		t.Fatalf("expected a host route for the answer, got %v", manager.routes())
+	if !routesAtWrite {
+		t.Fatalf("expected host route to be installed before replying, got %v", manager.routes())
 	}
 }
 
@@ -248,7 +245,8 @@ func newLoopbackProxy(t *testing.T) *DNSProxy {
 
 // captureWriter records the reply instead of sending it.
 type captureWriter struct {
-	msg *dns.Msg
+	msg     *dns.Msg
+	onWrite func()
 }
 
 func (w *captureWriter) LocalAddr() net.Addr {
@@ -259,6 +257,9 @@ func (w *captureWriter) RemoteAddr() net.Addr {
 }
 func (w *captureWriter) WriteMsg(msg *dns.Msg) error {
 	w.msg = msg
+	if w.onWrite != nil {
+		w.onWrite()
+	}
 	return nil
 }
 func (w *captureWriter) Write(payload []byte) (int, error) { return len(payload), nil }

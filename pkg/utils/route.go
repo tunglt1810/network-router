@@ -1,11 +1,15 @@
 package utils
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 )
+
+const routeCommandTimeout = 2 * time.Second
 
 // ErrRouteExists reports that the destination is already present in the routing
 // table. Adding a route is idempotent from the caller's point of view, so this
@@ -19,7 +23,10 @@ var ErrRouteMissing = errors.New("route not in table")
 // AddRouteViaGateway adds a static route via a specific gateway IP.
 // The daemon already runs as root, so `route` is invoked directly.
 func (System) AddRouteViaGateway(destination string, gatewayIP string) error {
-	output, err := exec.Command("route", "-n", "add", destination, gatewayIP).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), routeCommandTimeout)
+	defer cancel()
+
+	output, err := exec.CommandContext(ctx, "route", "-n", "add", destination, gatewayIP).CombinedOutput()
 	if err == nil {
 		return nil
 	}
@@ -31,7 +38,10 @@ func (System) AddRouteViaGateway(destination string, gatewayIP string) error {
 
 // DeleteRoute removes a route from the routing table.
 func (System) DeleteRoute(destination string) error {
-	output, err := exec.Command("route", "-n", "delete", destination).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), routeCommandTimeout)
+	defer cancel()
+
+	output, err := exec.CommandContext(ctx, "route", "-n", "delete", destination).CombinedOutput()
 	if err == nil {
 		return nil
 	}

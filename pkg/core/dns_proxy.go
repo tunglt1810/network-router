@@ -346,7 +346,9 @@ func (p *DNSProxy) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 	flattenCNAME(reply, question)
 
 	if routable && p.applier != nil {
-		p.applier.Submit(answerIPv4(reply))
+		for _, err := range p.applier.AddMany(answerIPv4(reply)) {
+			log.Printf("❌ Dynamic route for %s failed: %v", domain, err)
+		}
 	}
 
 	_ = w.WriteMsg(reply)

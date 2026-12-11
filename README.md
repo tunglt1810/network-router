@@ -18,8 +18,9 @@ The installer:
 2. Copies `config.yaml` to `/usr/local/etc/network-router/config.yaml`. An existing installed config is backed up first.
 3. Creates the state directory `/usr/local/var/network-router/`.
 4. Registers and starts the LaunchDaemon `com.bez.network-router`.
+5. Registers and starts the tray LaunchAgent for the logged-in user.
 
-The tray icon is opt-in:
+The tray can be controlled by hand:
 
 ```bash
 network-router tray-enable    # register and start the tray icon

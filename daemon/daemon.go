@@ -60,7 +60,6 @@ func (d *Daemon) Run() error {
 	if err := d.applier.ReconcileFromState(); err != nil {
 		log.Printf("Warning: could not reconcile leftover routes: %v", err)
 	}
-	d.applier.Start()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -180,6 +180,22 @@ else
     print_warning "IPC socket not found (daemon may still be starting)"
 fi
 
+# 8. Enable the tray agent for the logged-in user. The command must run in
+# the user's GUI session, so launchctl asuser sets the session and sudo -u
+# drops root. Without a GUI session (for example over SSH) this fails, and
+# the install still succeeds.
+print_step "Enabling tray agent..."
+TRAY_STATUS="running"
+if [ "$REAL_USER" = "root" ]; then
+    print_warning "Cannot enable tray for root. Run as a desktop user: network-router tray-enable"
+    TRAY_STATUS="not started"
+elif launchctl asuser "$REAL_UID" sudo -u "$REAL_USER" "$INSTALL_BIN_PATH" tray-enable; then
+    print_success "Tray agent enabled"
+else
+    print_warning "Could not enable tray (no GUI session?). Run as $REAL_USER: network-router tray-enable"
+    TRAY_STATUS="not started"
+fi
+
 echo ""
 echo -e "${GREEN}╔═══════════════════════════════════════════╗${NC}"
 echo -e "${GREEN}║  Installation Complete!                   ║${NC}"
@@ -187,7 +203,7 @@ echo -e "${GREEN}╚════════════════════
 echo ""
 echo -e "${BLUE}Services:${NC}"
 echo "  • Daemon: com.bez.network-router (running)"
-echo "  • Tray:   com.bez.network-router.tray (opt-in, not started)"
+echo "  • Tray:   com.bez.network-router.tray ($TRAY_STATUS)"
 echo ""
 echo -e "${BLUE}Commands:${NC}"
 echo "  • Status:  network-router status"
@@ -200,6 +216,5 @@ echo "  • Daemon: /var/log/network-router.log"
 echo "  • Tray:   /tmp/network-router-tray.log"
 echo ""
 echo ""
-echo -e "${YELLOW}⚡ Tray icon is NOT installed by default to avoid clutter.${NC}"
-echo -e "${BLUE}To enable it and get a menu bar icon, run:${NC} network-router tray-enable"
+echo -e "${BLUE}To hide the tray icon:${NC} network-router tray-disable"
 echo ""

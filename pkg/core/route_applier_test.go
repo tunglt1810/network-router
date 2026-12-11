@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 )
 
 func newApplierFixture(t *testing.T, gateway string) (*RouteApplier, *MockRouteManager, string) {
@@ -36,6 +35,8 @@ func TestNormalizeDestination(t *testing.T) {
 		{input: "127.0.0.1", wantErr: true},
 		{input: "224.0.0.1", wantErr: true},
 		{input: "169.254.1.1", wantErr: true},
+		{input: "100.64.0.1", wantErr: true},
+		{input: "100.100.100.100", wantErr: true},
 		{input: "2606:4700::1111", wantErr: true},
 		{input: "not-an-ip", wantErr: true},
 		{input: "", wantErr: true},
@@ -170,32 +171,28 @@ func TestApplierReconcileWithoutStateIsNotAnError(t *testing.T) {
 }
 
 // Route state is reachable from the handler goroutine the DNS library spawns per
-// query, so concurrent submission must stay consistent.
-func TestApplierSubmitIsSafeUnderConcurrency(t *testing.T) {
+// query, so concurrent route addition must stay consistent.
+func TestApplierAddManyIsSafeUnderConcurrency(t *testing.T) {
 	applier, _, _ := newApplierFixture(t, "172.20.10.1")
-	applier.Start()
-	defer applier.Stop()
 
 	var waitGroup sync.WaitGroup
 	for worker := 0; worker < 16; worker++ {
 		waitGroup.Add(1)
-		go func(worker int) {
+		go func() {
 			defer waitGroup.Done()
 			for i := 0; i < 20; i++ {
-				applier.Submit([]string{
+				if failures := applier.AddMany([]string{
 					"203.0.113.10",
 					"203.0.113.11",
 					"198.51.100.20",
-				})
+				}); len(failures) != 0 {
+					t.Errorf("unexpected add failures: %v", failures)
+				}
 			}
-		}(worker)
+		}()
 	}
 	waitGroup.Wait()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && applier.Count() < 3 {
-		time.Sleep(10 * time.Millisecond)
-	}
 	if applier.Count() != 3 {
 		t.Fatalf("expected exactly three distinct routes, got %d", applier.Count())
 	}

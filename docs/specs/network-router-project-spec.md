@@ -45,7 +45,7 @@ NetworkDetector --> SnapshotStore (atomic, single writer)
           v               |          |
       Coordinator --> Router --> RouteApplier --> macOS route command
           |                          ^
-          | start/stop               | Submit (async, non-blocking)
+          | start/stop               | AddMany (sync)
           v                          |
       DNSProxy --> UpstreamResolver --+
           ^              (phone DNS -> pinned -> degraded)
@@ -56,7 +56,7 @@ CLI client / Tray app -- JSON over Unix socket --> IPCServer
 Two invariants shape this layout:
 
 - `SnapshotStore` has exactly one writer, the network detector. Every other component reads an immutable snapshot. No component performs interface discovery on the DNS request path.
-- `RouteApplier` is the only writer of the routing table and of the route state file. The DNS proxy submits hosts to it asynchronously and never waits for a `route` invocation to complete.
+- `RouteApplier` is the only writer of the routing table and of the route state file. The DNS proxy installs routes synchronously through it before returning the DNS reply, ensuring the client's first connection uses the tethered path.
 
 ### 3.1 Components
 
@@ -68,9 +68,9 @@ Two invariants shape this layout:
 | Network detector | `daemon/network_detector.go` | Polls interface state, publishes `NetworkSnapshot`, and notifies the coordinator | Daemon goroutine |
 | Snapshot store | `pkg/core/network.go` | Publishes the latest immutable discovery result through an atomic pointer | Daemon process |
 | Router | `pkg/core/router.go` | Builds the route plan from configuration and resolves non-wildcard domains | Daemon process |
-| Route applier | `pkg/core/route_applier.go` | Sole owner of installed routes and of the state file; validates, deduplicates, persists, and reconciles | Daemon process and one worker goroutine |
+| Route applier | `pkg/core/route_applier.go` | Sole owner of installed routes and of the state file; validates, deduplicates, persists, and reconciles | Daemon process |
 | Route manager | `pkg/core/route_manager.go`, `pkg/utils/route.go` | Abstracts host route operations and provides a unit-test seam | Daemon process |
-| DNS proxy | `pkg/core/dns_proxy.go` | Serves UDP and TCP on loopback, manages resolver files, enforces IPv4, and submits resolved hosts for routing | Daemon goroutine |
+| DNS proxy | `pkg/core/dns_proxy.go` | Serves UDP and TCP on loopback, manages resolver files, enforces IPv4, and installs routes for resolved hosts | Daemon goroutine |
 | Upstream resolver | `pkg/core/upstream.go` | Selects and races upstreams over the tethered path; reports whether an answer is routable | Daemon process |
 | IPC server | `daemon/ipc.go` | Serves local JSON requests over a Unix socket | Daemon goroutine |
 | CLI client | `client/client.go` | Sends IPC requests and renders terminal output | User process |
@@ -157,7 +157,7 @@ Network events and `on` use one reconcile step. Routes are wanted when routing i
 4. Resolve non-wildcard domains and add each resolved IPv4 address as a `/32` host route.
 5. Record every installed destination in the state file.
 
-Destinations are validated before installation. Unspecified, loopback, multicast, and link-local targets are refused. Private ranges are permitted, because the configuration legitimately contains internal domains.
+Destinations are validated before installation. Unspecified, loopback, multicast, link-local, and CGNAT (`100.64.0.0/10`, used by Tailscale) targets are refused. Private ranges are permitted, because the configuration legitimately contains internal domains.
 
 A destination already present in the routing table is treated as installed and is recorded for cleanup, so it participates in the normal lifecycle rather than blocking it.
 
@@ -215,7 +215,7 @@ Preference order:
 
 Candidates in the tethered set are queried with a staggered race: the first fires immediately and each subsequent candidate 250 ms later, the first definitive answer wins, and the remainder are cancelled. In the common case this costs a single upstream query, because the phone resolver answers before the next candidate is due. The stagger bounds the cost of an unreachable candidate at 250 ms rather than at a full attempt timeout, which matters because a pinned resolver is unreachable until its host route exists.
 
-The total budget is 3.5 s, under the 5 s timeout macOS applies to a resolver listed in `/etc/resolver`. Each individual attempt is capped at 1.5 s.
+The total upstream budget is 3.5 s, leaving headroom under the 5 s timeout macOS applies to a resolver listed in `/etc/resolver` for synchronous route installation before the reply is sent. Each individual attempt is capped at 1.5 s.
 
 Only `NOERROR` and `NXDOMAIN` are definitive. `SERVFAIL`, `REFUSED`, and `NOTIMP` are treated as upstream failures and advance to the next candidate. A truncated reply is retried over TCP against the same upstream.
 
@@ -227,10 +227,10 @@ The degraded fallback exists because `/etc/resolver/<domain>` makes this proxy t
 2. When the query type is `AAAA`, `HTTPS`, or `SVCB`, the reply is an empty `NOERROR`. These types allow a client to reach a host without the `A` records that host routes are installed for, so answering them would let traffic leave over the default route.
 3. The query is resolved through `UpstreamResolver`.
 4. An `A` answer that holds a CNAME chain is flattened: its `A` records are re-owned by the queried name with the smallest TTL of the chain, and the CNAME records are dropped. Without this, mDNSResponder re-resolves the CNAME target, which no resolver file covers, through the default resolver, and the client connects to an address from the other network that has no route. This was observed with `api.line.me`, a CNAME to an Akamai name.
-5. When the answer is routable, its `A` records are submitted to `RouteApplier`. Submission is asynchronous and the reply is not gated on it.
+5. When the answer is routable, its `A` records are installed synchronously via `RouteApplier` before sending the DNS reply, so the client's first connection always uses the tethered path.
 6. `SERVFAIL` is returned only when no upstream produced an answer.
 
-The proxy keeps no answer cache. mDNSResponder caches answers above it, and every query that reaches the proxy resubmits its addresses, so a host whose first route attempt failed gets a route on the next query.
+The proxy keeps no answer cache. mDNSResponder caches answers above it, and every query that reaches the proxy re-installs routes for its addresses, so a host whose first route attempt failed gets a route on the next query.
 
 The proxy performs no domain matching. macOS forwards a query to it only when a file in `/etc/resolver` covers the name, and such a file covers the entire subtree beneath it. The resolver files are therefore the complete and authoritative scope definition, and every query reaching the proxy is in scope by construction.
 
@@ -343,11 +343,11 @@ Popup behavior (`tray/popup_darwin.go`):
 6. Installs the daemon LaunchDaemon at `/Library/LaunchDaemons/com.bez.network-router.plist`.
 7. Installs the tray plist template at `/usr/local/etc/network-router/tray-agent.plist`.
 8. Bootstraps and starts the daemon.
-9. Leaves the tray opt-in; users enable it with `network-router tray-enable`.
+9. Enables the tray for the logged-in user by running `network-router tray-enable` in that user's GUI session.
 
 The daemon plist runs at load, keeps the daemon alive, supplies a macOS command-search `PATH`, and writes stdout and stderr to `/var/log/network-router.log`.
 
-`network-router tray-enable` copies the installed tray template to the user's `~/Library/LaunchAgents`, bootstraps it into `gui/<uid>`, and kickstarts it. `tray-disable` boots it out and removes the per-user plist.
+`network-router tray-enable` copies the installed tray template to the user's `~/Library/LaunchAgents`, bootstraps it into `gui/<uid>`, and kickstarts it. The tray plist runs at load, so it starts again at each login. `tray-disable` boots it out and removes the per-user plist.
 
 `uninstall_service.sh` clears routes, stops both launchd services (SIGTERM first so the daemon cleans up, SIGKILL only after 5 seconds, matching only the installed binary's command line), removes generated resolver files marked with `# Generated by Network Router`, removes installed binaries, configuration, state directory, socket, and tray log files under its managed paths, and leaves `/var/log/network-router.log` for manual deletion.
 
@@ -375,7 +375,7 @@ The state file records each installed destination as a key. Values are ignored, 
 - The older CLI names `enable`, `apply`, `restart`, `disable`, and `clear` stay as aliases. `uninstall_service.sh` calls `clear`, because the installed binary may be an older version that does not know `off`.
 - Only IPv4 is routed. The proxy answers `AAAA`, `HTTPS`, and `SVCB` empty for the domains in scope so that IPv6 and address hints do not bypass the tethered path. Routing IPv6 over the tethered path is not implemented.
 - Pinning public resolvers to the tethered path sends DNS queries over cellular data.
-- The first connection to a newly resolved address may leave over the default route, because the DNS reply is not gated on the routing table. The window is bounded by a set lookup and one `route` invocation.
+- DNS replies for newly discovered addresses wait for synchronous route installation (bounded by a 2 s route-command timeout per new IPv4 address); already-routed addresses return immediately after an in-memory set lookup.
 - Because the proxy is the sole resolver for the configured domains, its availability determines the availability of those domains. Section 8.2 describes the degraded fallback that limits the consequence of an upstream failure.
 
 ## 16. Test and verification requirements
@@ -385,9 +385,9 @@ The automated test suite covers network discovery, routing, DNS behavior, and co
 - `pkg/utils/network_test.go`: hardware-port parsing, device remapping, IPv4 parsing, and link-local rejection.
 - `pkg/core/network_test.go`: service-aware phone selection and rejection of unknown active interfaces.
 - `pkg/core/router_test.go`: gateway selection after device remap, pinned-resolver routes, wildcard base-domain exclusion, fail-closed apply, and tolerance of pre-existing routes.
-- `pkg/core/route_applier_test.go`: destination normalization, gateway and target validation, idempotency, cleanup, startup reconciliation, atomic state writes, and concurrent submission.
+- `pkg/core/route_applier_test.go`: destination normalization, gateway and target validation, idempotency, cleanup, startup reconciliation, atomic state writes, and concurrent route addition.
 - `pkg/core/upstream_test.go`: upstream preference order, failover on `SERVFAIL`, `NXDOMAIN` as definitive, TCP retry after truncation, and the guarantee that a non-tethered answer is never reported routable.
-- `pkg/core/dns_proxy_test.go`: resolver-name deduplication, IP-literal rejection, idempotent start and stop, the guarantee that no resolver file is written when a listener fails to bind, selective reconciliation, empty answers for IPv6-preferring types, CNAME flattening, and route submission.
+- `pkg/core/dns_proxy_test.go`: resolver-name deduplication, IP-literal rejection, idempotent start and stop, the guarantee that no resolver file is written when a listener fails to bind, selective reconciliation, empty answers for IPv6-preferring types, CNAME flattening, and synchronous route installation before replying.
 - `daemon/coordinator_test.go`: phone loss, gateway rebinding, service restart, failed apply state, status derivation from the snapshot store, `on` after `off` surviving the next network event, `on` waiting when no snapshot exists or the phone is not ready, `on` rebinding a moved path, `off` keeping routes off, `refresh` success and failure, shutdown cleanup, and concurrent operations under the race detector.
 - `client/client_test.go`: per-action request timeouts and a CLI command for every IPC action.
 - `daemon/log_manager_test.go`: the next 10:00 truncation time.
